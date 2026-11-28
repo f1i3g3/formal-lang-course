@@ -125,6 +125,7 @@ class PreparedGraph:
 
 @dataclass(frozen=True)
 class ReferenceResult:
+    algorithm: str
     size: int
     sha256: str
 
@@ -281,28 +282,30 @@ def successful_job_keys(rows: list[dict]) -> set[tuple[str, ...]]:
 
 
 def references_from_rows(rows: list[dict]) -> dict[tuple, ReferenceResult]:
+    """Recover matrix fallbacks first, then prefer successful Hellings references."""
     references = {}
-    for row in rows:
-        if (
-            row.get("status") == "ok"
-            and row.get("algorithm") == "hellings"
-            and row.get("result_sha256")
-        ):
-            job = Job(**{field: row[field] for field in JOB_KEY_FIELDS})
-            job = Job(
-                graph=job.graph,
-                sample_nodes=int(job.sample_nodes),
-                seed=int(job.seed),
-                group=job.group,
-                query=job.query,
-                variant=job.variant,
-                algorithm=job.algorithm,
-                repeat=int(job.repeat),
-            )
-            references[reference_key(job)] = ReferenceResult(
-                size=int(row["result_size"]),
-                sha256=row["result_sha256"],
-            )
+    for algorithm in ("matrix", "hellings"):
+        for row in rows:
+            if (
+                row.get("status") == "ok"
+                and row.get("algorithm") == algorithm
+                and row.get("result_sha256")
+            ):
+                job = Job(
+                    graph=row["graph"],
+                    sample_nodes=int(row["sample_nodes"]),
+                    seed=int(row["seed"]),
+                    group=row["group"],
+                    query=row["query"],
+                    variant=row["variant"],
+                    algorithm=algorithm,
+                    repeat=int(row["repeat"]),
+                )
+                references[reference_key(job)] = ReferenceResult(
+                    algorithm=algorithm,
+                    size=int(row["result_size"]),
+                    sha256=row["result_sha256"],
+                )
     return references
 
 
@@ -325,7 +328,7 @@ def build_jobs(
     queries: tuple[str, ...] = tuple(BASE_QUERIES),
     grammar_studies: bool = False,
 ) -> tuple[list[Job], dict[tuple, QuerySpec]]:
-    """Build deterministic jobs, placing the Hellings reference before its consumers."""
+    """Build deterministic jobs with preferred and fallback references first."""
     variants = [BASE_QUERIES[name] for name in queries]
     if grammar_studies:
         variants.extend(GRAMMAR_STUDIES)
@@ -340,6 +343,8 @@ def build_jobs(
                 if algorithm != "hellings"
                 and (algorithm in CFPQ_ALGORITHMS or spec.regex is not None)
             ]
+            if targets and "matrix" not in targets:
+                targets.insert(0, "matrix")
             if "hellings" not in algorithms and not targets:
                 continue
             spec_key = (graph_name, spec.group, spec.name, spec.variant)
@@ -480,7 +485,7 @@ def worker_entry(
                 if not correct:
                     status = "incorrect"
                     detail = (
-                        "Result differs from Hellings reference: "
+                        f"Result differs from {expected.algorithm} reference: "
                         f"actual size/hash {result_size}/{result_sha256}, "
                         f"expected {expected.size}/{expected.sha256}"
                     )
@@ -710,11 +715,11 @@ def run_screening(args: argparse.Namespace) -> list[dict]:
             )
             started_utc = utc_now()
             print(f"RUN {job}", flush=True)
-            if expected is None and job.algorithm != "hellings":
+            if expected is None and job.algorithm not in ("hellings", "matrix"):
                 outcome = {
                     "status": "error",
                     "elapsed_seconds": 0.0,
-                    "detail": "Hellings reference is unavailable; job was not executed",
+                    "detail": "No successful Hellings or matrix reference; job was not executed",
                     "worker_exitcode": None,
                 }
             else:
@@ -735,7 +740,7 @@ def run_screening(args: argparse.Namespace) -> list[dict]:
                 "timeout_seconds": args.timeout,
                 "memory_limit_mb": args.memory_limit_mb,
                 "started_utc": started_utc,
-                "correctness_reference": "hellings" if expected else "",
+                "correctness_reference": expected.algorithm if expected else "",
                 "reference_result_size": expected.size if expected else None,
                 "reference_result_sha256": expected.sha256 if expected else None,
                 "stdout_log": f"{log_stem}.stdout.log",
@@ -745,11 +750,12 @@ def run_screening(args: argparse.Namespace) -> list[dict]:
             append_result_row(stream, row)
             rows.append(row)
             if (
-                job.algorithm == "hellings"
+                job.algorithm in ("hellings", "matrix")
                 and outcome["status"] == "ok"
                 and reference_key(job) not in references
             ):
                 references[reference_key(job)] = ReferenceResult(
+                    algorithm=job.algorithm,
                     size=outcome["result_size"],
                     sha256=outcome["result_sha256"],
                 )

@@ -64,7 +64,7 @@ def test_grammar_studies_have_independent_variants():
         grammar_studies=True,
     )
 
-    assert len(jobs) == 18
+    assert len(jobs) == 24
     assert {job.group for job in jobs} == {"grammar_size", "grammar_ambiguity"}
     assert {job.variant for job in jobs} == {
         "compact",
@@ -72,12 +72,50 @@ def test_grammar_studies_have_independent_variants():
         "unambiguous",
         "ambiguous",
     }
-    for index in range(0, len(jobs), 3):
-        assert [job.algorithm for job in jobs[index : index + 3]] == [
+    for index in range(0, len(jobs), 4):
+        assert [job.algorithm for job in jobs[index : index + 4]] == [
             "hellings",
+            "matrix",
             "tensor_msbfs",
             "gll",
         ]
+
+
+def test_matrix_is_added_as_fallback_reference():
+    jobs, _ = build_jobs(
+        ["coAuthorsCiteseer"],
+        sample_nodes=64,
+        seed=42,
+        repeats=1,
+        algorithms=("gll",),
+        queries=("a_star",),
+    )
+
+    assert [job.algorithm for job in jobs] == ["hellings", "matrix", "gll"]
+
+
+def test_hellings_is_preferred_over_recovered_matrix_reference():
+    key = ("coAuthorsCiteseer", 64, 42, "regular_vs_cfpq", "a_star", "unambiguous")
+    matrix_row = {
+        **make_job("matrix").__dict__,
+        "status": "ok",
+        "result_size": 12,
+        "result_sha256": "a" * 64,
+    }
+    hellings_row = {
+        **make_job("hellings").__dict__,
+        "status": "ok",
+        "result_size": 12,
+        "result_sha256": "b" * 64,
+    }
+
+    fallback = references_from_rows([matrix_row])[key]
+    preferred = references_from_rows([matrix_row, hellings_row])[key]
+
+    assert fallback.algorithm == "matrix"
+    assert fallback.sha256 == "a" * 64
+    assert preferred.algorithm == "hellings"
+    assert preferred.sha256 == "b" * 64
 
 
 def test_csv_append_resume_and_reference_recovery(tmp_path):

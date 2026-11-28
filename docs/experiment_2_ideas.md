@@ -265,6 +265,32 @@
 9. Пиковую память лучше измерять отдельно от Python-only `tracemalloc`: последний не покрывает все внешние буферы SciPy.
 10. Каждая таблица и диаграмма в отчёте должна восстанавливаться из сохранённых сырых результатов.
 
+### Внешний screening-runner
+
+Готовый runner находится в `scripts/run_experiment_2_screening.py`. Он заранее сохраняет BFS-выборку в CSR `.npz`, запускает каждую конфигурацию в отдельном spawn-процессе и сразу дописывает её результат в `results.csv` с `flush`/`fsync`. Загрузка исходного архива и подготовка подграфа в замер алгоритма не входят; CFG → WCNF/RSM входят в `algorithm_seconds`.
+
+Технический запуск на малой выборке:
+
+```bash
+python scripts/run_experiment_2_screening.py --graphs coAuthorsCiteseer --sample-nodes 64 --queries a_star --repeats 1 --timeout 30 --output-dir experiment_2_results/smoke
+```
+
+Основная серия после выбора лимитов:
+
+```bash
+python scripts/run_experiment_2_screening.py --graphs coAuthorsCiteseer belgium_osm --sample-nodes 10000 --repeats 5 --timeout 60 --memory-limit-mb 4096 --grammar-studies
+```
+
+Продолжение той же серии без повторения успешных конфигураций:
+
+```bash
+python scripts/run_experiment_2_screening.py --graphs coAuthorsCiteseer belgium_osm --sample-nodes 10000 --repeats 5 --timeout 60 --memory-limit-mb 4096 --grammar-studies --resume
+```
+
+Для ограничения набора есть `--algorithms`, `--queries` и `--max-jobs`. Даже при выборе только неэталонного алгоритма runner сначала добавляет задание Хеллингса: его размер и SHA-256 отсортированного множества пар служат эталоном корректности. Само множество между процессами не передаётся.
+
+Ключ resume: граф, размер и seed выборки, группа, запрос, вариант грамматики, алгоритм и повтор. Пропускаются только строки `ok`; `incorrect`, `timeout`, `memory_limit`, `out_of_memory` и `error` запускаются повторно. При таймауте `elapsed_seconds` равен заданному лимиту. Пиковая RSS сохраняется и по наблюдениям родителя, и по внутреннему сэмплеру worker'а; обе величины являются оценками. Подготовленные матрицы и метаданные лежат в `prepared/`, stdout/stderr каждого процесса — в `logs/`, сведения об окружении — в `environment.json`.
+
 ---
 
 ## 7. Какие графики дадут содержательный доклад

@@ -2,10 +2,10 @@ import networkx as nx
 from pyformlang.cfg import CFG, Epsilon, Terminal, Variable
 from pyformlang.finite_automaton import State, Symbol
 from pyformlang.rsa import RecursiveAutomaton
-from scipy.sparse import csc_matrix
+from scipy.sparse import csc_matrix, csr_matrix, kron
 
 from project.graph_lib import get_graph_node_edges, graph_to_nfa
-from project.rpq_lib import AdjacencyMatrixFA, intersect_automata
+from project.rpq_lib import AdjacencyMatrixFA
 from project.rsm_lib import RsmState, boolean_decompress_rsm, get_rsm_state_edges
 
 
@@ -166,69 +166,104 @@ def tensor_based_cfpq(
     final_nodes: set[int] = None,
 ) -> set[tuple[int, int]]:
     """
-    Return (u, v) pairs from start_nodes to final_nodes connected by a path whose labels
-    derive from the RSM initial label, via tensor-based fixed-point iteration.
+    Return CFPQ pairs using MSBFS over the tensor product of the graph and RSM.
+
+    Each row of the BFS front stores the product states reachable from one graph
+    vertex. Complete RSM paths add non-terminal edges to the graph, and the
+    process repeats until a fixed point is reached.
     """
+    nodes = set(graph.nodes)
+    start_nodes = set(start_nodes) if start_nodes else nodes
+    final_nodes = set(final_nodes) if final_nodes else nodes
+
     rsm_m = boolean_decompress_rsm(rsm)
-    graph_m = AdjacencyMatrixFA(
-        graph_to_nfa(nx.MultiDiGraph(graph), start_nodes, final_nodes)
+    graph_m = AdjacencyMatrixFA(graph_to_nfa(nx.MultiDiGraph(graph), nodes, nodes))
+
+    graph_size = graph_m.states_count
+    rsm_size = rsm_m.states_count
+    if graph_size == 0 or rsm_size == 0:
+        return set()
+
+    rsm_start_indexes = sorted(
+        rsm_m.states_to_indexes[state] for state in rsm_m.start_states
     )
+    front_rows: list[int] = []
+    front_columns: list[int] = []
+    for graph_index in range(graph_size):
+        for rsm_index in rsm_start_indexes:
+            front_rows.append(graph_index)
+            front_columns.append(graph_index * rsm_size + rsm_index)
 
-    def delta(tc: csc_matrix) -> dict[Symbol, csc_matrix]:
-        """
-        Project the tensor product's transitive closure onto the graph automaton:
-        map each complete RSM derivation of a non-terminal to a new edge labelled by that non-terminal,
-        skipping edges already present in graph_m.
-        """
-        res: dict[Symbol, csc_matrix] = {}
-
-        for i, j in zip(*tc.nonzero()):
-            rsm_i, rsm_j = i % rsm_m.states_count, j % rsm_m.states_count
-            st1, st2 = rsm_m.indexes_to_states[rsm_i], rsm_m.indexes_to_states[rsm_j]
-
-            if st1 in rsm_m.start_states and st2 in rsm_m.final_states:
-                assert st1.value[0] == st2.value[0]
-                nonterm = st1.value[0]
-
-                graph_i, graph_j = i // rsm_m.states_count, j // rsm_m.states_count
-                if (
-                    nonterm in graph_m.adj_matrices
-                    and graph_m.adj_matrices[nonterm][graph_i, graph_j]
-                ):
-                    continue
-
-                if nonterm not in res:
-                    res[nonterm] = csc_matrix(
-                        (graph_m.states_count, graph_m.states_count), dtype=bool
-                    )
-                res[nonterm][graph_i, graph_j] = True
-
-        return res
+    final_indexes: dict[Symbol, list[int]] = {}
+    for state in rsm_m.final_states:
+        nonterm = state.value[0]
+        final_indexes.setdefault(nonterm, []).append(rsm_m.states_to_indexes[state])
 
     while True:
-        transitive_closure = intersect_automata(graph_m, rsm_m).transitive_closure()
-        m_delta = delta(transitive_closure)
+        product_size = graph_size * rsm_size
+        front = csr_matrix(
+            (
+                [True] * len(front_rows),
+                (front_rows, front_columns),
+            ),
+            shape=(graph_size, product_size),
+            dtype=bool,
+        )
+        visited = front.copy()
+        product_matrices = {
+            symbol: kron(
+                graph_m.adj_matrices[symbol],
+                rsm_m.adj_matrices[symbol],
+                format="csr",
+            )
+            for symbol in graph_m.adj_matrices.keys() & rsm_m.adj_matrices.keys()
+        }
 
-        if not m_delta:
+        while front.nnz:
+            new_front = csr_matrix(front.shape, dtype=bool)
+            for product in product_matrices.values():
+                new_front += front @ product
+            front = (new_front.astype(bool) > visited).tocsr()
+            visited += front
+
+        reachability = visited.tocsc()
+        deltas: dict[Symbol, csc_matrix] = {}
+        for nonterm, rsm_finals in final_indexes.items():
+            final_reach = csr_matrix((graph_size, graph_size), dtype=bool)
+            for rsm_index in rsm_finals:
+                final_reach += reachability[:, rsm_index::rsm_size]
+            final_reach = final_reach.astype(bool)
+
+            current = graph_m.adj_matrices.get(nonterm)
+            if current is not None:
+                final_reach = (final_reach != current).tocsr()
+            final_reach.eliminate_zeros()
+            if final_reach.nnz:
+                deltas[nonterm] = final_reach.tocsc()
+
+        if not deltas:
             break
 
-        for symbol in m_delta.keys():
+        for symbol, delta in deltas.items():
             if symbol not in graph_m.adj_matrices:
-                graph_m.adj_matrices[symbol] = m_delta[symbol]
+                graph_m.adj_matrices[symbol] = delta
             else:
-                graph_m.adj_matrices[symbol] += m_delta[symbol]
+                graph_m.adj_matrices[symbol] = (
+                    graph_m.adj_matrices[symbol] + delta
+                ).astype(bool)
 
+    start_matrix = graph_m.adj_matrices.get(rsm.initial_label)
+    if start_matrix is None:
+        return set()
+
+    start_matrix = start_matrix.tocsr()
     valid_pairs: set[tuple[int, int]] = set()
-    start_m = graph_m.adj_matrices.get(rsm.initial_label)
-    if start_m is None:
-        return valid_pairs
-
     for start in start_nodes:
-        for final in final_nodes:
-            if start_m[
-                graph_m.states_to_indexes[State(start)],
-                graph_m.states_to_indexes[State(final)],
-            ]:
+        start_index = graph_m.states_to_indexes[State(start)]
+        _, final_indexes_for_start = start_matrix[start_index].nonzero()
+        for final_index in final_indexes_for_start:
+            final = graph_m.indexes_to_states[final_index].value
+            if final in final_nodes:
                 valid_pairs.add((start, final))
 
     return valid_pairs
@@ -288,63 +323,100 @@ class GllConfig:
         return hash((self.rsm_state, self.graph_state, self.gss_v))
 
 
-def get_new_configs(
-    conf: GllConfig,
-    gss: nx.MultiDiGraph,
-    graph: nx.DiGraph,
-    rsm: RecursiveAutomaton,
-    res: set[tuple[int, int]],
-    init_gss_v: GssV,
-) -> set[GllConfig]:
-    """
-    Return successor configurations of `conf` in one GLL step (consume RSM+graph edges,
-     enter a box, or exit a box); mutates `gss` and `res`.
-    """
-    new_configs = set()
-    graph_edges: dict[any, set[any]] = get_graph_node_edges(
-        nx.MultiDiGraph(graph), conf.graph_state
-    )
-    rsm_edges: dict[Symbol, set[RsmState]] = get_rsm_state_edges(rsm, conf.rsm_state)
+class _GllEngine:
+    """GLL work-list engine with precomputed graph and RSM adjacency."""
 
-    labels = set(graph_edges.keys()) & set(rsm_edges.keys())
-    for label in labels:
-        for rsm_st in rsm_edges[label]:
-            for graph_st in graph_edges[label]:
-                new_configs.add(GllConfig(rsm_st, graph_st, conf.gss_v))
+    def __init__(self, rsm: RecursiveAutomaton, graph: nx.DiGraph):
+        multi_graph = nx.MultiDiGraph(graph)
+        self.graph_edges = {
+            node: get_graph_node_edges(multi_graph, node) for node in multi_graph.nodes
+        }
 
-    for rsm_label in rsm_edges:
-        if rsm_label in rsm.labels:
-            for rsm_start_st in rsm.get_box(rsm_label).start_state:
-                new_rsm_st = RsmState(rsm_label, rsm_start_st)
-                new_gss_v = GssV(new_rsm_st, conf.graph_state)
+        self.rsm_edges: dict[RsmState, dict[Symbol, set[RsmState]]] = {}
+        self.rsm_starts: dict[Symbol, set[RsmState]] = {}
+        self.rsm_finals: set[RsmState] = set()
+        for nonterm, box in rsm.boxes.items():
+            self.rsm_starts[nonterm] = {
+                RsmState(nonterm, state) for state in box.start_state
+            }
+            self.rsm_finals.update(
+                RsmState(nonterm, state) for state in box.final_states
+            )
+            for state in box.dfa.states:
+                rsm_state = RsmState(nonterm, state)
+                self.rsm_edges[rsm_state] = get_rsm_state_edges(rsm, rsm_state)
 
-                if new_gss_v in gss.nodes and gss.nodes[new_gss_v]["pop_set"]:
-                    for graph_st in gss.nodes[new_gss_v]["pop_set"]:
-                        for rsm_st in rsm_edges[rsm_label]:
-                            gss.add_edge(new_gss_v, conf.gss_v, label=rsm_st)
-                            new_configs.add(GllConfig(rsm_st, graph_st, conf.gss_v))
-                    continue
+        self.rsm_labels = set(rsm.labels)
+        self.initial_label = rsm.initial_label
+        self.init_gss_v = GssV(RsmState(Symbol("$"), State(0)), -1)
+        self.gss_pop: dict[GssV, set[int]] = {self.init_gss_v: set()}
+        self.gss_edges: dict[GssV, set[tuple[RsmState, GssV]]] = {
+            self.init_gss_v: set()
+        }
+        self.queue: list[GllConfig] = []
+        self.queued: set[GllConfig] = set()
+        self.processed: set[GllConfig] = set()
+        self.result: set[tuple[int, int]] = set()
 
-                for rsm_st in rsm_edges[rsm_label]:
-                    gss.add_node(new_gss_v, pop_set=None)
-                    gss.add_edge(new_gss_v, conf.gss_v, label=rsm_st)
+    def _enqueue(self, config: GllConfig) -> None:
+        if config not in self.processed and config not in self.queued:
+            self.queued.add(config)
+            self.queue.append(config)
 
-                new_configs.add(GllConfig(new_rsm_st, conf.graph_state, new_gss_v))
+    def _add_gss_edge(self, source: GssV, return_state: RsmState, target: GssV) -> None:
+        self.gss_pop.setdefault(source, set())
+        self.gss_edges.setdefault(source, set()).add((return_state, target))
 
-    if conf.rsm_state.state in rsm.get_box(conf.rsm_state.nonterm).final_states:
-        if gss.nodes[conf.gss_v]["pop_set"] is None:
-            gss.nodes[conf.gss_v]["pop_set"] = set()
-        gss.nodes[conf.gss_v]["pop_set"].add(conf.graph_state)
+    def _initialize(self, start_nodes: set[int]) -> None:
+        for rsm_state in self.rsm_starts.get(self.initial_label, set()):
+            for graph_state in start_nodes:
+                gss_v = GssV(rsm_state, graph_state)
+                self._add_gss_edge(gss_v, rsm_state, self.init_gss_v)
+                self._enqueue(GllConfig(rsm_state, graph_state, gss_v))
 
-        gss_edges: dict[RsmState, set[GssV]] = get_graph_node_edges(gss, conf.gss_v)
-        for label in gss_edges:
-            for gss_v in gss_edges[label]:
-                if gss_v == init_gss_v:
-                    res.add((conf.gss_v.graph_state, conf.graph_state))
-                    continue
-                new_configs.add(GllConfig(label, conf.graph_state, gss_v))
+    def _process(self, config: GllConfig) -> None:
+        graph_edges = self.graph_edges.get(config.graph_state, {})
+        rsm_edges = self.rsm_edges.get(config.rsm_state, {})
 
-    return new_configs
+        for label in graph_edges.keys() & rsm_edges.keys():
+            for rsm_state in rsm_edges[label]:
+                for graph_state in graph_edges[label]:
+                    self._enqueue(GllConfig(rsm_state, graph_state, config.gss_v))
+
+        for rsm_label in rsm_edges.keys() & self.rsm_labels:
+            return_states = rsm_edges[rsm_label]
+            for rsm_start in self.rsm_starts.get(rsm_label, set()):
+                new_gss_v = GssV(rsm_start, config.graph_state)
+                for return_state in return_states:
+                    self._add_gss_edge(new_gss_v, return_state, config.gss_v)
+
+                for graph_state in tuple(self.gss_pop[new_gss_v]):
+                    for return_state in return_states:
+                        self._enqueue(
+                            GllConfig(return_state, graph_state, config.gss_v)
+                        )
+                self._enqueue(GllConfig(rsm_start, config.graph_state, new_gss_v))
+
+        if config.rsm_state not in self.rsm_finals:
+            return
+
+        self.gss_pop[config.gss_v].add(config.graph_state)
+        for return_state, gss_v in tuple(self.gss_edges[config.gss_v]):
+            if gss_v == self.init_gss_v:
+                self.result.add((config.gss_v.graph_state, config.graph_state))
+            else:
+                self._enqueue(GllConfig(return_state, config.graph_state, gss_v))
+
+    def run(self, start_nodes: set[int]) -> set[tuple[int, int]]:
+        self._initialize(start_nodes)
+        while self.queue:
+            config = self.queue.pop()
+            self.queued.remove(config)
+            if config in self.processed:
+                continue
+            self.processed.add(config)
+            self._process(config)
+        return self.result
 
 
 def gll_based_cfpq(
@@ -354,41 +426,18 @@ def gll_based_cfpq(
     final_nodes: set[int] = None,
 ) -> set[tuple[int, int]]:
     """
-    Return (u, v) pairs, u in start_nodes and v in final_nodes, connected by a path derivable
-    from the RSM initial label, via a GLL work list over configurations (None means all nodes).
+    Return CFPQ pairs using GLL over an RSM (None means all graph nodes).
+
+    Graph and RSM adjacency, GSS edges and pop sets are built once and reused
+    while processing configurations.
     """
-    states = set(n for n in graph.nodes)
-    start_nodes = set(n for n in start_nodes) if start_nodes else states
-    final_nodes = set(n for n in final_nodes) if final_nodes else states
+    states = set(graph.nodes)
+    start_nodes = set(start_nodes) if start_nodes else states
+    final_nodes = set(final_nodes) if final_nodes else states
 
-    queue: set[GllConfig] = set()
-    processed_config: set[GllConfig] = set()
-    gss = nx.MultiDiGraph()
-    init_gss_v = GssV(RsmState(Symbol("$"), State(0)), -1)
-    res = set()
-
-    # Initialization of configurations and GSS nodes
-    for rsm_start in rsm.get_box(rsm.initial_label).start_state:
-        for graph_state in start_nodes:
-            rsm_state = RsmState(rsm.initial_label, rsm_start)
-            gss_v = GssV(rsm_state, graph_state)
-
-            gss.add_node(gss_v, pop_set=None)
-            gss.add_edge(gss_v, init_gss_v, label=rsm_state)
-            config = GllConfig(rsm_state, graph_state, gss_v)
-            queue.add(config)
-
-    # Configuration processing
-    while queue:
-        config = queue.pop()
-        if config in processed_config:
-            continue
-
-        processed_config.add(config)
-        queue |= get_new_configs(config, gss, graph, rsm, res, init_gss_v)
-
+    result = _GllEngine(rsm, graph).run(start_nodes)
     return {
-        (start_state, final_state)
-        for start_state, final_state in res
-        if start_state in start_nodes and final_state in final_nodes
+        (start, final)
+        for start, final in result
+        if start in start_nodes and final in final_nodes
     }

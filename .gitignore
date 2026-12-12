@@ -148,3 +148,7 @@ _minted-presentation/
 
 # MacOS
 .DS_Store
+
+# Downloaded datasets and generated experiment results
+data/spla/
+experiment_2_results/
